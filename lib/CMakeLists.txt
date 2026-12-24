@@ -38,6 +38,7 @@ list(APPEND ieee802_11_sources
     signal_field_impl.cc
     sync_long.cc
     sync_short.cc
+    fast_sync_short.cc
     utils.cc
     viterbi_decoder/base.cc
     append_crc32_impl.cc
