@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Receive 802.11a/g frames with gr-ieee802-11 and pass each MPDU to hwsim_bridge.py over UDP.
 
-The PHY is upstream's hier block, generated once with:
-    grcc -o hwsim examples/wifi_phy_hier.grc
-
 Live from a HackRF:      ./sdr_rx.py --channel 11
 From a recorded capture: ./sdr_rx.py --channel 11 --file capture.iq
 (capture = hackrf_transfer -r capture.iq -f 2462000000 -s 20000000)
 
-Two things in front of the PHY matter on a HackRF and on a small machine:
-  * the DC offset is removed. It is perfectly self-correlated and otherwise
-    keeps the short-preamble detector triggered almost all the time.
-  * a burst gate drops everything that is not at least --squelch dB above the
-    measured noise floor, so the PHY only works on the bursts. Each of the
-    PHY's per-sample blocks costs about half a Raspberry Pi 4 core at 20 Msps.
+The receive chain is fast_sync_short -> sync_long -> FFT -> frame_equalizer ->
+decode_mac. fast_sync_short looks at every sample, so it is the part that
+decides whether a small machine keeps up; it also removes the DC offset, which
+on a HackRF is perfectly self-correlated and would otherwise keep the
+short-preamble detector triggered almost all the time.
+
+--squelch puts a burst gate in front that only lets through what rises above
+the noise floor. It was needed while the detector was a chain of separate
+blocks and is off by default now.
 
 Each datagram is an 8-byte header ('HWSM', signal dBm as int8, rate in
 500 kbit/s units, frequency in MHz as uint16 LE) followed by the MPDU without
@@ -25,19 +25,16 @@ import os
 import signal
 import socket
 import struct
-import sys
 import time
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import numpy as np
 import pmt
-from gnuradio import blocks, gr
-from gnuradio import filter as gr_filter
+from gnuradio import blocks, fft, gr
+from gnuradio.fft import window
 import ieee802_11
-from wifi_phy_hier import wifi_phy_hier
 
 RATES = [6, 9, 12, 18, 24, 36, 48, 54]          # indexed by gr-ieee802-11 encoding
+SYNC_LENGTH = 320
 SUBTYPES = {(0, 4): 'probe-req', (0, 5): 'probe-resp', (0, 8): 'beacon', (0, 11): 'auth', (0, 12): 'deauth',
             (0, 13): 'action', (1, 8): 'block-ack-req', (1, 9): 'block-ack', (1, 11): 'rts', (1, 12): 'cts',
             (1, 13): 'ack', (2, 0): 'data', (2, 4): 'null', (2, 8): 'qos-data', (2, 12): 'qos-null'}
@@ -59,7 +56,7 @@ class burst_gate(gr.basic_block):
     nanoseconds per sample; the PHY behind it then sees only the bursts. A burst is passed
     with `pre` blocks of lead-in and `hang` blocks of tail so that preambles are not clipped
     and short dips do not split a frame. Samples are passed through unchanged; the DC offset
-    is only removed for the power measurement (the DC blocker behind the gate does the rest).
+    is only removed for the power measurement (fast_sync_short behind the gate does the rest).
     """
     B = 32
     CHUNK = 1 << 16
@@ -168,10 +165,8 @@ def main():
     ap.add_argument('--vga', type=int, default=12, help='HackRF VGA (baseband) gain, 0-62 dB in 2 dB steps')
     ap.add_argument('--amp', action='store_true', help='enable the HackRF front-end amplifier')
     ap.add_argument('--sensitivity', type=float, default=0.56, help='short-preamble detection threshold')
-    ap.add_argument('--squelch', type=float, default=5.0,
-                    help='pass only bursts this many dB above the noise floor to the PHY (default 5; '
-                         'lower catches weaker frames but lets more noise through, which costs speed)')
-    ap.add_argument('--no-squelch', action='store_true', help='feed every sample to the PHY (slow)')
+    ap.add_argument('--squelch', type=float, default=0.0,
+                    help='gate the input: pass only bursts this many dB above the noise floor (0 = off, default)')
     ap.add_argument('--no-dc-block', action='store_true', help='leave the DC offset in (only for an SDR without one)')
     ap.add_argument('--udp', default='127.0.0.1:52001', help='bridge address')
     ap.add_argument('--noise-floor', type=float, default=-95.0, help='dBm assumed for signal = floor + SNR')
@@ -200,32 +195,30 @@ def main():
         src.set_bandwidth(samp_rate)
         total = 0
 
-    try:
-        src.set_min_output_buffer(4 * burst_gate.CHUNK)     # hand the gate large chunks
-    except (AttributeError, RuntimeError):
-        pass
-    chain = [src]
     gate = None
-    if not args.no_squelch:
+    head = src
+    if args.squelch > 0:
+        try:
+            src.set_min_output_buffer(4 * burst_gate.CHUNK)     # hand the gate large chunks
+        except (AttributeError, RuntimeError):
+            pass
         gate = burst_gate(args.squelch)
-        chain.append(gate)
-    if not args.no_dc_block:
-        # behind the gate this runs on the bursts only
-        chain.append(gr_filter.dc_blocker_cc(32, False))
-    phy = wifi_phy_hier(bandwidth=samp_rate, chan_est=ieee802_11.LS, encoding=ieee802_11.BPSK_1_2,
-                        frequency=mhz * 1e6, sensitivity=args.sensitivity)
+        tb.connect(src, gate)
+        head = gate
+    detect = ieee802_11.fast_sync_short(args.sensitivity, 2, 0 if args.no_dc_block else 32, False, False)
+    sync_long = ieee802_11.sync_long(SYNC_LENGTH, False, False)
+    equalizer = ieee802_11.frame_equalizer(ieee802_11.LS, mhz * 1e6, samp_rate, False, False)
+    decode = ieee802_11.decode_mac(False, False)
     sink = udp_pdu_sink((host, int(port)), mhz, args.noise_floor, args.verbose)
-    tb.connect(*chain, phy)
-    tb.connect(phy, blocks.null_sink(gr.sizeof_gr_complex))     # unused transmit half
-    tb.msg_connect((phy, 'mac_out'), (sink, 'in'))
+    tb.connect(head, detect, sync_long)
+    tb.connect(detect, blocks.delay(gr.sizeof_gr_complex, SYNC_LENGTH), (sync_long, 1))
+    tb.connect(sync_long, blocks.stream_to_vector(gr.sizeof_gr_complex, 64),
+               fft.fft_vcc(64, True, window.rectangular(64), True, 1), equalizer, decode)
+    tb.msg_connect((decode, 'out'), (sink, 'in'))
 
     def consumed():
         """Input samples taken so far (the osmosdr source is a hier block and cannot be asked)."""
-        if args.file:
-            return src.nitems_written(0)
-        if gate:
-            return gate.n_in
-        return chain[1].nitems_read(0) if len(chain) > 1 else 0
+        return gate.n_in if gate else detect.nitems_read(0)
 
     stop = []
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
@@ -239,27 +232,26 @@ def main():
         while not stop:
             time.sleep(0.2)
             done = consumed()
-            # the hier block's idle transmit half never finishes, so end-of-file is detected here
-            if total and done >= total:
+            if total and done >= total - 4 * burst_gate.B:
                 eof_at = eof_at or time.time()
                 if time.time() - eof_at > 1.5:          # let the decoder drain
                     break
             if args.stats and time.time() - last >= args.stats:
                 now = time.time()
-                passed = 100.0 * gate.n_out / max(1, gate.n_in) if gate else 100.0
-                print('stats frames=%d %.1f Msps in, %.0f%% past the gate, floor %.1f dBFS %s' % (
-                    sink.count, (done - last_n) / (now - last) / 1e6, passed,
-                    gate.floor_db() if gate else float('nan'), sink.kinds), flush=True)
+                gated = ', %.0f%% past the gate, floor %.1f dBFS' % (
+                    100.0 * gate.n_out / max(1, gate.n_in), gate.floor_db()) if gate else ''
+                print('stats frames=%d %.1f Msps in%s %s' % (
+                    sink.count, (done - last_n) / (now - last) / 1e6, gated, sink.kinds), flush=True)
                 last, last_n = now, done
     finally:
         dt = (eof_at or time.time()) - t0
         done = consumed()
-        passed = 100.0 * gate.n_out / max(1, gate.n_in) if gate else 100.0
+        gated = ', %.1f%% passed the gate' % (100.0 * gate.n_out / max(1, gate.n_in)) if gate else ''
         tb.stop()
         tb.wait()
     print('done: %d frames in %.1f s  kinds=%s' % (sink.count, dt, sink.kinds))
-    print('input: %.2f s of signal, %.1f%% passed the gate, processed at %.2fx real time' % (
-        done / samp_rate, passed, done / samp_rate / dt))
+    print('input: %.2f s of signal%s, processed at %.2fx real time' % (
+        done / samp_rate, gated, done / samp_rate / dt))
 
     for ta, n in sorted(sink.transmitters.items(), key=lambda kv: -kv[1])[:10]:
         print('  transmitter %s  %d frames' % (ta, n))
