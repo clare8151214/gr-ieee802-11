@@ -23,5 +23,6 @@ install(FILES
     signal_field.h
     sync_long.h
     sync_short.h
+    fast_sync_short.h
     append_crc32.h DESTINATION include/ieee802_11
 )

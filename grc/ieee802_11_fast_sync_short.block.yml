@@ -1,0 +1,54 @@
+id: ieee802_11_fast_sync_short
+label: WiFi Fast Sync Short
+category: '[IEEE802.11]'
+
+parameters:
+-   id: log
+    label: Log
+    dtype: bool
+    default: 'False'
+    options: ['True', 'False']
+    option_labels: [Enable, Disable]
+-   id: debug
+    label: Debug
+    dtype: bool
+    default: 'False'
+    options: ['True', 'False']
+    option_labels: [Enable, Disable]
+-   id: threshold
+    label: Threshold
+    dtype: real
+    default: '0.56'
+-   id: min_plateau
+    label: Min Plateau
+    dtype: int
+    default: '2'
+-   id: dc_length
+    label: DC Blocker Length
+    dtype: int
+    default: '32'
+
+inputs:
+-   domain: stream
+    dtype: complex
+    multiplicity: '1'
+
+outputs:
+-   domain: stream
+    dtype: complex
+    multiplicity: '1'
+asserts:
+- ${ threshold > 0 }
+- ${ min_plateau > 0 }
+- ${ dc_length >= 0 }
+
+templates:
+    imports: import ieee802_11
+    make: ieee802_11.fast_sync_short(${threshold}, ${min_plateau}, ${dc_length}, ${log}, ${debug})
+
+documentation: |-
+    Short-preamble detection straight from raw samples: the DC blocker, the
+    delay/conjugate/multiply/moving-average correlator and Sync Short in one
+    block. Connect it where Sync Short's output would go.
+
+file_format: 1
