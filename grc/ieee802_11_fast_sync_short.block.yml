@@ -51,4 +51,8 @@ documentation: |-
     delay/conjugate/multiply/moving-average correlator and Sync Short in one
     block. Connect it where Sync Short's output would go.
 
+    DC Blocker Length is the blocker the detection works behind. The samples
+    passed on only have one DC value per frame taken off, measured in the gap
+    before the frame. Set it to 0 for an SDR without a DC offset.
+
 file_format: 1

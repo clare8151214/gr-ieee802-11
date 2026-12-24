@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2013, 2016 Bastian Bloessl <bloessl@ccs-labs.org>
+ * Copyright (C) 2026 Johnson Cheng <46043005+clare8151214@users.noreply.github.com>
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -33,6 +34,12 @@ static const unsigned int LAG = 16;
 static const unsigned int COR_WINDOW = 48;
 static const unsigned int POW_WINDOW = 64;
 
+// The DC offset that is taken off the samples of a frame is the DC blocker's
+// moving average from this many samples before the frame was detected. The
+// short preamble is 160 samples and detection happens somewhere inside it, so
+// that average lies in the gap before the frame, where there is only noise.
+static const unsigned int DC_LOOKBACK = 176;
+
 class fast_sync_short_impl : public fast_sync_short
 {
 
@@ -63,6 +70,8 @@ public:
           d_cor_r(0),
           d_cor_i(0),
           d_pow_sum(0),
+          d_frame_dc_r(0),
+          d_frame_dc_i(0),
           d_rot_r(1),
           d_rot_i(0),
           d_step_r(1),
@@ -70,12 +79,18 @@ public:
     {
         // One ring length for every history: the longest look-back plus one.
         unsigned int size = 1;
-        while (size < std::max(DC_LENGTH, POW_WINDOW) + 1) {
+        while (size < std::max(DC_LENGTH + DC_LOOKBACK, POW_WINDOW) + 1) {
             size <<= 1;
         }
         d_mask = size - 1;
-        for (std::vector<float>* ring : { &d_raw_r, &d_raw_i, &d_mean_r, &d_mean_i,
-                                          &d_sig_r, &d_sig_i, &d_prod_r, &d_prod_i,
+        for (std::vector<float>* ring : { &d_raw_r,
+                                          &d_raw_i,
+                                          &d_mean_r,
+                                          &d_mean_i,
+                                          &d_sig_r,
+                                          &d_sig_i,
+                                          &d_prod_r,
+                                          &d_prod_i,
                                           &d_pow }) {
             ring->assign(size, 0.0f);
         }
@@ -110,6 +125,7 @@ public:
         float* const raw_i = d_raw_i.data();
         float* const mean_r = d_mean_r.data();
         float* const mean_i = d_mean_i.data();
+
         float* const sig_r = d_sig_r.data();
         float* const sig_i = d_sig_i.data();
         float* const prod_r = d_prod_r.data();
@@ -117,6 +133,7 @@ public:
         float* const pwr = d_pow.data();
         unsigned int n = d_n;
         double dc1_r = d_dc1_r, dc1_i = d_dc1_i, dc2_r = d_dc2_r, dc2_i = d_dc2_i;
+        float frame_dc_r = d_frame_dc_r, frame_dc_i = d_frame_dc_i;
         double cor_r = d_cor_r, cor_i = d_cor_i, pow_sum = d_pow_sum;
         double rot_r = d_rot_r, rot_i = d_rot_i, step_r = d_step_r, step_i = d_step_i;
         bool copying = d_state == COPY;
@@ -131,8 +148,12 @@ public:
             float x_i = in[i].imag();
             const unsigned int now = n & mask;
 
-            // DC blocker, as the short form of gr::filter::dc_blocker_cc: the
-            // sample in the middle minus a moving average of a moving average.
+            // Detection works on x, the input behind a DC blocker (the short
+            // form of gr::filter::dc_blocker_cc: the sample in the middle
+            // minus a moving average of a moving average). That blocker is
+            // wide enough to keep slow wander around DC from triggering the
+            // detector, and wide enough to reach the subcarriers next to DC.
+            // So it is not what gets passed on: see where a frame starts.
             if (D) {
                 const unsigned int old = (n - D) & mask;
                 dc1_r += double(x_r) - raw_r[old];
@@ -166,6 +187,10 @@ public:
             pwr[now] = energy;
             sig_r[now] = x_r;
             sig_i[now] = x_i;
+            // the input at the instant the lagged detection sample stands for,
+            // and where the DC blocker stood before a frame that is found now
+            const unsigned int source = (n - (D - 1) - LAG) & mask;
+            const unsigned int before = n - DC_LOOKBACK;
             n++;
 
             // |cor| / pow_sum > threshold, without the square root and the division
@@ -194,6 +219,16 @@ public:
                 rot_i = 0;
                 step_r = std::cos(double(d_freq_offset));
                 step_i = -std::sin(double(d_freq_offset));
+                // the DC blocker's moving average of its moving average, as it
+                // was then: only needed here, so it is summed up here
+                double sum_r = 0;
+                double sum_i = 0;
+                for (unsigned int k = 0; k < D; k++) {
+                    sum_r += mean_r[(before - k) & mask];
+                    sum_i += mean_i[(before - k) & mask];
+                }
+                frame_dc_r = float(sum_r * dc_scale);
+                frame_dc_i = float(sum_i * dc_scale);
                 tag_frame(nitems_written(0) + o, nitems_read(0) + i);
             }
 
@@ -202,8 +237,17 @@ public:
                 continue;
             }
 
-            out[o] = gr_complex(float(lag_r * rot_r - lag_i * rot_i),
-                                float(lag_r * rot_i + lag_i * rot_r));
+            // What is passed on is the input itself with one DC value per frame
+            // taken off, so that no subcarrier is attenuated. Without a DC
+            // blocker it is exactly what sync_short passes on.
+            float pass_r = lag_r;
+            float pass_i = lag_i;
+            if (D) {
+                pass_r = raw_r[source] - frame_dc_r;
+                pass_i = raw_i[source] - frame_dc_i;
+            }
+            out[o] = gr_complex(float(pass_r * rot_r - pass_i * rot_i),
+                                float(pass_r * rot_i + pass_i * rot_r));
             const double next_r = rot_r * step_r - rot_i * step_i;
             rot_i = rot_r * step_i + rot_i * step_r;
             rot_r = next_r;
@@ -220,6 +264,8 @@ public:
         d_dc1_i = dc1_i;
         d_dc2_r = dc2_r;
         d_dc2_i = dc2_i;
+        d_frame_dc_r = frame_dc_r;
+        d_frame_dc_i = frame_dc_i;
         d_cor_r = cor_r;
         d_cor_i = cor_i;
         d_pow_sum = pow_sum;
@@ -261,9 +307,10 @@ private:
     // histories, all indexed by the sample counter d_n
     unsigned int d_mask;
     unsigned int d_n;
-    std::vector<float> d_raw_r, d_raw_i;   // input, for the DC blocker
+    std::vector<float> d_raw_r, d_raw_i;   // input, for the DC blocker and for passing on
     std::vector<float> d_mean_r, d_mean_i; // first moving average of the DC blocker
-    std::vector<float> d_sig_r, d_sig_i;   // DC-free signal, for the lag
+
+    std::vector<float> d_sig_r, d_sig_i;   // input behind the DC blocker, for the lag
     std::vector<float> d_prod_r, d_prod_i; // x[n] * conj(x[n - 16])
     std::vector<float> d_pow;              // |x[n]|^2
 
@@ -272,6 +319,9 @@ private:
     double d_dc2_r, d_dc2_i;
     double d_cor_r, d_cor_i;
     double d_pow_sum;
+
+    // DC offset taken off the frame being copied
+    float d_frame_dc_r, d_frame_dc_i;
 
     // frequency correction of the frame being copied
     double d_rot_r, d_rot_i;

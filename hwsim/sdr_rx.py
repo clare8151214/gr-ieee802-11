@@ -7,7 +7,7 @@ From a recorded capture: ./sdr_rx.py --channel 11 --file capture.iq
 
 The receive chain is fast_sync_short -> sync_long -> FFT -> frame_equalizer ->
 decode_mac. fast_sync_short looks at every sample, so it is the part that
-decides whether a small machine keeps up; it also removes the DC offset, which
+decides whether a small machine keeps up; it also handles the DC offset, which
 on a HackRF is perfectly self-correlated and would otherwise keep the
 short-preamble detector triggered almost all the time.
 
